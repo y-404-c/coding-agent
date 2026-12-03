@@ -67,7 +67,9 @@ class QuixBugsDataset:
         if not self.source_url:
             raise DatasetError("未配置 source_url，无法自动拉取数据集")
         self.root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="quixbugs-") as tmp:
+        # 临时目录必须和目标 root 在同一文件系统：容器里 root 可能是挂载卷，
+        # 系统 /tmp 是另一层 overlay，跨设备 shutil.move 会报 Invalid cross-device link。
+        with tempfile.TemporaryDirectory(prefix="quixbugs-", dir=self.root) as tmp:
             tmp_path = Path(tmp)
             archive = tmp_path / "quixbugs.zip"
             self._download(archive)

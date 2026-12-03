@@ -97,6 +97,22 @@ class EvalSettings(BaseModel):
     reports_dir: Path = PROJECT_ROOT / "reports"
 
 
+class RedisSettings(BaseModel):
+    """异步任务队列的缓存层；连不上时自动降级到进程内内存。"""
+
+    url: str = "redis://127.0.0.1:6379/0"
+    job_prefix: str = "ca:job:"
+    job_ttl_s: int = 24 * 3600
+    connect_timeout_s: float = 1.0
+
+    @field_validator("job_ttl_s")
+    @classmethod
+    def _check_ttl(cls, value: int) -> int:
+        if value < 60:
+            raise ValueError("job_ttl_s 至少 60 秒")
+        return value
+
+
 class Settings(BaseSettings):
     """YAML 为底、环境变量覆盖（CA_LLM__MODEL 这类）。"""
 
@@ -114,6 +130,7 @@ class Settings(BaseSettings):
     sandbox: SandboxSettings = Field(default_factory=SandboxSettings)
     dataset: DatasetSettings = Field(default_factory=DatasetSettings)
     eval: EvalSettings = Field(default_factory=EvalSettings)
+    redis: RedisSettings = Field(default_factory=RedisSettings)
 
     @classmethod
     def load(cls, path: Path | str | None = None) -> Settings:

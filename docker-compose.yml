@@ -1,0 +1,35 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      # 覆盖 .env 里的本地地址：容器内 redis 是另一个 service
+      CA_REDIS__URL: redis://redis:6379/0
+      CA_DATASET__AUTO_FETCH: "true"
+    volumes:
+      # 数据集与 SQLite 持久化，避免每次重建容器重新下载。
+      # bind mount 到预建目录并 chown 999:999（容器 app 用户），非 root 可写。
+      - ./var:/app/var
+      - ./data/quixbugs:/app/data/quixbugs
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - ca-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  ca-redis:

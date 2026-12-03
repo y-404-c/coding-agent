@@ -26,6 +26,26 @@ ca eval run --strategies S0,S1,S2,S3,S4 --reps 3      # 跑完自动写 reports/
 ca report build                                        # 也可从库中重建表
 ```
 
+## 0.1 SWE-bench Lite 硬案例：Agent 相对裸测的可核验增量
+
+QuixBugs 已接近饱和，正确率维度拉不开差距。因此补做 SWE-bench-Lite 的真实仓库题，取两道有代表性的案例（同一模型 `qwen3.8-flash`、同一套 SWE-bench 官方 harness）：
+
+| 题目 | 裸 prompt 结果 | Agent 结果 | 官方 harness 判定 |
+|---|---|---|---|
+| `django__django-14534` | patch 无法 apply | 隔离容器内 46 步自主定位，产出补丁 | `resolved=true`，2 个 FAIL_TO_PASS 全过、PASS_TO_PASS 零回归 |
+| `pytest-dev__pytest-6116` | patch 无法 apply | 改对 2 个文件、既有测试零回归 | `resolved=false`，仅差 2 个 FAIL_TO_PASS（软梯度案例） |
+
+**判定的可信度来源**：不是 patch 文本相似度、不是 Agent 自报通过，而是 SWE-bench 官方 harness 在对应镜像容器内跑 `FAIL_TO_PASS` / `PASS_TO_PASS` 的结果。django-14534 的案例中 **未使用 few-shot、未接触 gold patch**。
+
+**证据链位置**（与项目二共用，集中存放在 `../agent-eval/data/swebench/`）：
+
+- 原始轨迹：`../agent-eval/data/swebench/traces/django-14534.traj.json`
+- Agent 产出的 patch：`../agent-eval/data/swebench/preds/agent_14534_clean.json`
+- 官方判定原文：`../agent-eval/data/swebench/verdicts/official.json`（`resolved` / `patch_successfully_applied` / 逐条测试名）
+- 汇总报告：`../agent-eval/reports/swebench-harness-v1/report.md`
+
+两题是**有选择的代表性案例**，不是随机抽样，也不能代表 SWE-bench Lite 整体通过率；其余题因 step_limit 未收敛，未计入此处结论。简历中引用这两题时必须带这个口径。
+
 ## 1. 实验结论要回答什么
 
 | 问题 | 对应消融 |
@@ -41,7 +61,7 @@ ca report build                                        # 也可从库中重建�
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| 单元测试 | 通过 | `python -m pytest -q` → 72 passed |
+| 单元测试 | 通过 | `python -m pytest -q` → 99 passed |
 | 数据集可运行性 | 40/40 | [dataset_smoke.md](reports/dataset_smoke.md)（异常题 0） |
 | 全链路（Loop→工具→patch→沙箱→落库） | 通过 | `ca selftest`（脚本化客户端，**不代表真实指标**） |
 | FastAPI / Gradio demo | 已实现，本地可跑 | 见第 9 节 |
@@ -228,6 +248,63 @@ python demo/gradio_app.py
 
 没有安装包时可用 `$env:PYTHONPATH="src"; python -m codingagent ...` 等价运行。
 
+### 11.1 容器化部署（FastAPI + Redis 异步任务）
+
+同步 `POST /runs` 适合受控实验；生产形态下 Agent 一次运行要几十秒到几分钟，
+用异步任务接口提交后立即返回 job_id，后台线程池执行，客户端轮询结果。
+
+```bash
+# 启动 api + redis 两个服务（.env 提供模型密钥，不进镜像）
+docker compose up --build -d
+
+# 提交任务，拿 job_id 后轮询
+curl -X POST localhost:8000/jobs -H 'Content-Type: application/json' \
+  -d '{"problem_id":"bitcount","strategy":"S2"}'
+curl localhost:8000/jobs/<job_id>          # queued/running/succeeded/failed
+curl localhost:8000/jobs                    # 最近 50 个任务摘要
+curl localhost:8000/healthz                 # job_backend=memory|redis
+```
+
+设计要点：
+
+- **Redis 可选降级**：`build_job_store()` 启动时 ping Redis，连不上自动用
+  `MemoryJobStore`，所以本地单测不需要 Redis；compose 里 redis 是独立 service，
+  带 `depends_on: service_healthy`，任务状态跨请求可见。
+- **状态机**：`queued → running → succeeded / failed`，失败也落 `error` 字段，
+  不会只打日志丢状态；`GET /jobs` 只返回摘要，完整 trace 在终态的 `GET /jobs/{id}`。
+- **并发边界**：AgentRunner 内部是同步子进程调用，`JobExecutor` 用
+  `ThreadPoolExecutor(max_workers=2)` 在边界处卸载，不是把阻塞塞进事件循环。
+- **容器安全**：多阶段构建、非 root 用户、`/healthz` 健康检查；数据集与 SQLite
+  用 bind mount 挂到宿主机预授权目录（uid 999），Redis 数据用命名卷；
+  `env_file` 注入密钥，`.dockerignore` 排除 `.env`/`data`/`var`。
+
+### 11.2 多 Agent 协作：Planner → Executor → Critic
+
+单 Agent 的 ReAct 只做「定位—修改—验证」，没有自我审查与二次规划。协作层把
+角色拆开，Executor 直接复用既有 AgentRunner，不重写执行逻辑：
+
+```bash
+curl -X POST localhost:8000/collab -H 'Content-Type: application/json' \
+  -d '{"problem_id":"bitcount","strategy":"S2"}'
+# 返回 approved / final_decision / rounds / reviews / total_tokens / dead_letter / cached
+```
+
+设计要点（都在 `src/codingagent/multiagent/`，有 14 项离线单测）：
+
+- **三角色**：Planner 把题目拆成修复计划；Executor 带计划跑五工具循环；
+  Critic 只看 patch + 测试报告给 `approve/revise/reject`，判 `revise` 时把建议
+  回喂下一轮，形成条件边回环（`max_rounds=2`）。
+- **防答案泄漏**：Planner/Critic 的 prompt 里只有 `buggy_code` 与测试，**不含
+  `correct_code`**；Critic 的裁决不能替代官方 harness，评审放行但测试没过会
+  强制落死信，防止评审放水被当成功。
+- **共享黑板**：角色间状态走 `Blackboard`，写入带 `expected_version` 做 CAS，
+  并发写冲突抛 `BlackboardConflict` 可重试；消息 append-only，可重建决策链。
+- **工程边界**：`idempotency_key(problem_id, strategy)` 防重复提交烧 token；
+  `BoundedSemaphore(max_concurrency=2)` 限流；`token_budget=60000` 封顶；
+  超轮次/异常落 dead-letter 并附原因，不静默丢弃。
+- **失败降级**：Planner 解析失败用默认计划，Critic 失败保守拒绝，协作层异常
+  落死信——任一角色故障都不会让整个服务 5xx。
+
 ## 12. 项目结构
 
 ```
@@ -246,10 +323,14 @@ coding-agent/
 │   ├── dataset/                    # QuixBugs 获取/校验/配对
 │   ├── eval/                       # metrics、report、experiment runner、regrade harness
 │   ├── storage/repository.py       # SQLite trace 仓储
-│   ├── api/                        # FastAPI（不暴露 correct_code）
+│   ├── jobs/                       # 异步任务：models / store(Redis+内存) / executor
+│   ├── multiagent/                 # 协作层：blackboard(CAS) / roles / orchestrator / models
+│   ├── api/                        # FastAPI：同步实验 + 异步 /jobs + 多 Agent /collab（不暴露 correct_code）
 │   └── …
+├── Dockerfile                      # 多阶段构建、非 root、/healthz
+├── docker-compose.yml              # api + redis 编排，数据集/SQLite bind mount
 ├── demo/gradio_app.py              # 逐步修复过程可视化
-├── tests/                          # 72 个单测：parser/guards/工具/策略/loop/harness
+├── tests/                          # 85 个单测：parser/guards/工具/策略/loop/harness/jobs
 ├── data/quixbugs/                  # 40 题数据（fetch 生成）
 ├── reports/                        # ab_results.md / runs.csv / summary.json / dataset_smoke.md
 └── var/runs.db                     # trace 库（selftest 用独立 var/selftest.db）
@@ -259,7 +340,7 @@ coding-agent/
 
 1. 不编数字：README 与报告里的指标全部来自脚本输出；未跑的一律 `___` / 待实测。
 2. 不 clone 现成 Agent 仓库：Agent Loop、工具、harness、报告均为本仓库实现，未使用 LangChain 等 Agent 框架。
-3. 不用完整 SWE-bench：主线是 QuixBugs 40 题。
+3. 不跑完整 SWE-bench：主线是 QuixBugs 40 题受控实验；SWE-bench Lite 只取 2 题做硬案例对照（见 0.1 节），不代表整体通过率。
 4. 不套黑盒框架：策略只替换 `ContextBuilder`，循环可控可审计。
 5. 不静默丢题：单题异常/超时也会落库，smoke 如实列出 `buggy_passes` / `correct_fails`。
 6. 不把 pass@1 绝对值当卖点：卖点是同模型下的 **S0 → S4 delta**。
@@ -272,8 +353,10 @@ coding-agent/
 - [x] 错误分类表 + 结构化回喂 + 2 次上限 + 降级兜底（分层在 `correction/`）
 - [x] 独立可复跑 harness，判定物是测试结果（`ca eval regrade`）
 - [x] 5 策略 × 40 题 × 3 次真实评测（600/600）
+- [x] SWE-bench 2 题硬案例 + 官方 harness 判定，证据链见 0.1 节
 - [x] A/B 表四个指标的真实值（见第 0 节与 `reports/ab_results.md`）
 - [x] pass@1 / pass@2 / 定位 / token 成本四项定义（第 9.2 节）
 - [x] 失败 case 均有 `error_category` 与完整 trace（SQLite）
+- [x] 异步任务队列（Redis+内存双后端）+ 多 Agent 协作（Planner/Critic + 黑板 CAS）
 - [x] README 第一屏是主结果表
 - [ ] demo 公网链接（**未部署**，本地可跑）

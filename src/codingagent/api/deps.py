@@ -9,7 +9,14 @@ from codingagent.context.base import ContextBuilder
 from codingagent.dataset import QuixBugsDataset
 from codingagent.domain.enums import Strategy
 from codingagent.domain.models import Problem, RunTrace
+from codingagent.jobs import JobExecutor, JobStore, MemoryJobStore, build_job_store
 from codingagent.llm import LLMClient, build_llm
+from codingagent.multiagent import (
+    CriticRole,
+    ExecutorRole,
+    MultiAgentOrchestrator,
+    PlannerRole,
+)
 from codingagent.storage import TraceRepository
 from codingagent.tools import ToolRegistry, build_default_registry
 
@@ -24,8 +31,11 @@ class Container:
     tools: ToolRegistry
     support_files: dict[str, str]
     problems: list[Problem]
+    job_store: JobStore = field(default_factory=MemoryJobStore)
     builders: dict[Strategy, ContextBuilder] = field(default_factory=dict)
     _llm: LLMClient | None = None
+    _executor: JobExecutor | None = None
+    _orchestrator: MultiAgentOrchestrator | None = None
 
     @classmethod
     def build(cls, settings: Settings) -> Container:
@@ -42,6 +52,7 @@ class Container:
             tools=build_default_registry(),
             support_files=dataset.support_files(),
             problems=problems,
+            job_store=build_job_store(settings.redis),
         )
 
     @property
@@ -49,6 +60,50 @@ class Container:
         if self._llm is None:
             self._llm = build_llm(self.settings.llm)
         return self._llm
+
+    @property
+    def executor(self) -> JobExecutor:
+        if self._executor is None:
+            self._executor = JobExecutor(
+                runner=self._run_job,
+                store=self.job_store,
+                max_workers=2,
+            )
+        return self._executor
+
+    @property
+    def orchestrator(self) -> MultiAgentOrchestrator:
+        """多 Agent 协作编排器：Planner/Executor/Critic 复用同一 LLM 与 Runner。"""
+        if self._orchestrator is None:
+            planner = PlannerRole(self.llm)
+            critic = CriticRole(self.llm)
+            # Executor 每次 execute 时构造一个绑定本 Container 依赖的 AgentRunner，
+            # 复用既有 ReAct 循环，不重写执行逻辑。
+            container = self
+
+            class _BoundRunner:
+                def run(self, problem, strategy, **kw):  # type: ignore[no-untyped-def]
+                    runner = AgentRunner(
+                        llm=container.llm,
+                        settings=container.settings,
+                        builder=container.builder(Strategy(str(strategy))),
+                        tools=container.tools,
+                        support_files=container.support_files,
+                    )
+                    return runner.run(problem, strategy, **kw)
+
+            self._orchestrator = MultiAgentOrchestrator(
+                planner=planner,
+                executor=ExecutorRole(_BoundRunner()),
+                critic=critic,
+            )
+        return self._orchestrator
+
+    def _run_job(self, problem_id: str, strategy: str, repeat_index: int) -> dict:
+        """后台线程入口：复用同步 run，把 trace 序列化成任务结果。"""
+
+        trace = self.run(problem_id, Strategy(strategy), repeat_index)
+        return trace.model_dump(mode="json")
 
     def builder(self, strategy: Strategy) -> ContextBuilder:
         if strategy not in self.builders:

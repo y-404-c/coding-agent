@@ -1,0 +1,19 @@
+.git
+.venv
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+.ruff_cache
+.mypy_cache
+
+# 密钥绝不进镜像，运行时由 env_file 注入
+.env
+.env.local
+
+# 数据集/产物不打包：容器启动按 auto_fetch 拉取，SQLite 落挂载卷
+data/
+var/
+reports/
+demo/
+tests/
